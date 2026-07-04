@@ -1,10 +1,11 @@
 #ifndef GPS_SENSOR_H
 #define GPS_SENSOR_H
 
+#include <ModestIoT.h>
 #include <TinyGPSPlus.h>
 #include <HardwareSerial.h>
 
-class GPSSensor {
+class GPSSensor : public Sensor {
 private:
     TinyGPSPlus gps;
     HardwareSerial gpsSerial;
@@ -14,8 +15,11 @@ private:
     int txPin;
     bool locationFix;
 
+protected:
+    void processEvent(Event& event) override;
+
 public:
-    GPSSensor(int uartNum, int rx, int tx);
+    GPSSensor(int uartNum, int rx, int tx, EventHandler* parentHandler = nullptr);
 
     void scanLocation();
     double getLatitude() const;
