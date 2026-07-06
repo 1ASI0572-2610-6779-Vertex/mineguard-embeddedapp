@@ -1,179 +1,212 @@
 #include "MineGuardDevice.h"
-#include <Arduino.h>
+#include "MineGuardTelemetryPackage.h"
+#include <WiFi.h>
 
-MineGuardDevice::MineGuardDevice(
-    int redLedPin, int greenLedPin, int buzzerPin, uint8_t lcdAddr,
-    int trigPin, int echoPin, int pulsePin, int collisionPin, int sosPin,
-    int gpsSerial, int gpsRx, int gpsTx)
-    : dangerLed(redLedPin, false, this),
-      safeLed(greenLedPin, true, this),
-      buzzer(buzzerPin, 1000, this),
-      display(lcdAddr, 16, 2, this),
-      proximity(trigPin, echoPin, this),
-      pulse(pulsePin, this),
-      collision(collisionPin, this),
-      sos(sosPin, this),
-      gps(gpsSerial, gpsRx, gpsTx, this),
+MineGuardDevice::MineGuardDevice(const char* wifiSsid, const char* wifiPassword,
+                                 const char* edgeTelemetryUrl, const char* edgeDeviceId,
+                                 const char* edgeApiKey)
+    : Device(100, 0),
+      dangerLed(RED_LED_PIN, false, this),
+      safeLed(GREEN_LED_PIN, true, this),
+      buzzer(BUZZER_PIN, 450, this),
+      display(LCD_ADDRESS, 16, 2, true, this),
+      distanceSensor(DISTANCE_TRIG_PIN, DISTANCE_ECHO_PIN, this),
+      pulseSensor(PULSE_PIN, this),
+      collisionSensor(COLLISION_PIN, this),
+      sosButton(SOS_PIN, 80, this),
+      gpsSensor(GPS_SERIAL, GPS_RX_PIN, GPS_TX_PIN, this),
+      wifiDriver(wifiSsid, wifiPassword),
+      edgeGateway(wifiDriver, edgeTelemetryUrl, edgeApiKey),
+      deviceId(edgeDeviceId),
       collisionHoldUntil(0),
       sosHoldUntil(0),
-      lastMetricSentAt(0),
-      metricPending(false),
-      metricCallback(nullptr) {
+      lastTelemetryQueuedAt(0),
+      lastDisplaySignature(""),
+      lastDangerState(false),
+      lastAlarmSoundState(false),
+      indicatorsInitialized(false) {
 }
 
 bool MineGuardDevice::initialize() {
-    Serial.println("Initializing MineGuard Device...");
-    if (!display.initialize()) {
-        Serial.println("Failed to initialize LCD display!");
-        return false;
-    }
-    display.setLine(0, " MineGuard V2.1 ");
-    display.setLine(1, "  Initializing..");
-    display.handle(LcdDisplay::REFRESH_COMMAND);
-    Serial.println("MineGuard Device initialized successfully!");
+    Serial.println("Initializing MineGuard with Modest IoT Nano Framework...");
+
+    wifiDriver.connect();
+    Serial.println("WiFi connection requested. Use a 2.4 GHz network for ESP32.");
+    initializeAsynchronousEngine(10);
+
+    appendSensorToScheduler(&distanceSensor, Sensor::MEASURE_DATA_REQUESTED_EVENT_IDENTIFIER);
+    appendSensorToScheduler(&pulseSensor, Sensor::MEASURE_DATA_REQUESTED_EVENT_IDENTIFIER);
+    appendSensorToScheduler(&collisionSensor, Sensor::MEASURE_DATA_REQUESTED_EVENT_IDENTIFIER);
+    appendSensorToScheduler(&sosButton, Sensor::MEASURE_DATA_REQUESTED_EVENT_IDENTIFIER);
+    appendSensorToScheduler(&gpsSensor, Sensor::MEASURE_DATA_REQUESTED_EVENT_IDENTIFIER);
+
+    display.setLineBuffer(0, " MineGuard Ready");
+    display.setLineBuffer(1, "Framework active");
+    display.handle(CharacterLcdDisplay::UPDATE_TEXT_COMMAND);
+
+    MineGuardSnapshot initialSnapshot = {999.0f, 0, false, false, false};
+    MineGuardStatus initialStatus = safetyPolicy.evaluate(initialSnapshot);
+    refreshIndicators(initialStatus);
+    Serial.println("MineGuard ready. Framework scheduler is active.");
     return true;
 }
 
-void MineGuardDevice::setMetricCallback(void (*callback)(double, double, float, int, bool, bool, bool)) {
-    metricCallback = callback;
-}
-
-// ── Event-driven reactions: log, latch momentary events, flag telemetry ──
 void MineGuardDevice::on(Event event) {
-    if (event == UltrasonicSensor::OBJECT_NEARBY_EVENT) {
-        Serial.print("OBJECT NEARBY: ");
-        Serial.print(proximity.getDistance());
-        Serial.println(" cm");
-        metricPending = true;
-
-    } else if (event == PulseSensor::HIGH_HEART_RATE_EVENT) {
-        Serial.print("HIGH HEART RATE: ");
-        Serial.print(pulse.getBpm());
-        Serial.println(" bpm");
-        metricPending = true;
-
-    } else if (event == PulseSensor::FATIGUE_EVENT) {
-        Serial.print("FATIGUE (low heart rate): ");
-        Serial.print(pulse.getBpm());
-        Serial.println(" bpm");
-        metricPending = true;
-
-    } else if (event == CollisionSensor::COLLISION_DETECTED_EVENT) {
-        Serial.println("COLLISION DETECTED!");
+    if (event.identifier == MineGuardCollisionSensor::COLLISION_DETECTED_EVENT_IDENTIFIER) {
+        Serial.println(">> EVENT: COLLISION DETECTED");
         collisionHoldUntil = millis() + COLLISION_HOLD_MS;
-        metricPending = true;
-
-    } else if (event == EmergencyButton::SOS_PRESSED_EVENT) {
-        Serial.println("SOS ACTIVATED by operator!");
-        sosHoldUntil = millis() + SOS_HOLD_MS;
-        metricPending = true;
+    } else if (event.identifier == Button::BUTTON_PRESSED_EVENT_IDENTIFIER) {
+        if (event.sourceId == SOS_PIN) {
+            Serial.println(">> EVENT: SOS PRESSED");
+            sosHoldUntil = millis() + SOS_HOLD_MS;
+        }
     }
+
+    MineGuardStatus status = evaluateCurrentStatus();
+    int bpm = pulseSensor.getBeatsPerMinute();
+    float distanceCm = distanceSensor.getDistanceInCentimeters();
+    if (distanceCm < 0.0f) {
+        distanceCm = 999.0f;
+    }
+
+    bool alarmSound = shouldSoundAlarm(status);
+    if (status.danger != lastDangerState || alarmSound != lastAlarmSoundState || !indicatorsInitialized) {
+        refreshIndicators(status);
+        lastDangerState = status.danger;
+        lastAlarmSoundState = alarmSound;
+        indicatorsInitialized = true;
+    }
+
+    refreshDisplay(status, bpm, distanceCm);
+    queueTelemetryIfDue(status, bpm, distanceCm);
 }
 
-// ── Optional command tracing ──
-void MineGuardDevice::handle(Command command) {
-    if (command == Led::TURN_ON_COMMAND || command == Led::TURN_OFF_COMMAND ||
-        command == Buzzer::TURN_ON_COMMAND || command == Buzzer::TURN_OFF_COMMAND) {
-        // Hook for actuator-state logging if needed.
+MineGuardStatus MineGuardDevice::evaluateCurrentStatus() {
+    int bpm = pulseSensor.getBeatsPerMinute();
+    float distanceCm = distanceSensor.getDistanceInCentimeters();
+    if (distanceCm < 0.0f) {
+        distanceCm = 999.0f;
     }
+
+    MineGuardSnapshot snapshot = {
+        distanceCm,
+        bpm,
+        pulseSensor.hasSignal(),
+        millis() < collisionHoldUntil,
+        millis() < sosHoldUntil
+    };
+    return safetyPolicy.evaluate(snapshot);
 }
 
-void MineGuardDevice::refreshIndicators(bool danger) {
-    if (danger) {
+bool MineGuardDevice::shouldSoundAlarm(const MineGuardStatus& status) const {
+    return status.proximityAlert ||
+           status.highHeartRateAlert ||
+           status.fatigueAlert ||
+           status.collisionAlert;
+}
+
+void MineGuardDevice::refreshIndicators(const MineGuardStatus& status) {
+    if (status.danger) {
         dangerLed.handle(Led::TURN_ON_COMMAND);
         safeLed.handle(Led::TURN_OFF_COMMAND);
-        buzzer.handle(Buzzer::TURN_ON_COMMAND);
     } else {
         dangerLed.handle(Led::TURN_OFF_COMMAND);
         safeLed.handle(Led::TURN_ON_COMMAND);
-        buzzer.handle(Buzzer::TURN_OFF_COMMAND);
+    }
+
+    if (shouldSoundAlarm(status)) {
+        buzzer.handle(MineGuardBuzzer::TURN_ON_COMMAND);
+    } else {
+        buzzer.handle(MineGuardBuzzer::TURN_OFF_COMMAND);
     }
 }
 
-void MineGuardDevice::refreshDisplay(bool proximityAlert, bool hrAlert,
-                                     bool collisionActive, bool sosActive, int bpm) {
-    // Row 0: highest-priority alert headline
-    if (sosActive)            display.setLine(0, "!SOS ACTIVATED! ");
-    else if (collisionActive) display.setLine(0, "!COLLISION ALERT");
-    else if (hrAlert && bpm < PulseSensor::FATIGUE_BPM_THRESHOLD)
-                              display.setLine(0, "!FATIGUE ALERT! ");
-    else if (proximityAlert)  display.setLine(0, "!OBJECT NEARBY! ");
-    else if (hrAlert)         display.setLine(0, "!HIGH HEART RATE");
-    else                      display.setLine(0, "MineGuard [OK]  ");
+String MineGuardDevice::buildHeader(const MineGuardStatus& status) const {
+    char header[17];
+    if (status.sosAlert) {
+        snprintf(header, sizeof(header), "!SOS ACTIVATED! ");
+    } else if (status.collisionAlert) {
+        snprintf(header, sizeof(header), "!COLLISION ALERT");
+    } else if (status.proximityAlert) {
+        snprintf(header, sizeof(header), "!NEAR OBJECT!  ");
+    } else if (status.highHeartRateAlert) {
+        snprintf(header, sizeof(header), "!HIGH HEART RATE");
+    } else if (status.fatigueAlert) {
+        snprintf(header, sizeof(header), "!FATIGUE ALERT! ");
+    } else {
+        snprintf(header, sizeof(header), "MineGuard [OK]  ");
+    }
+    return String(header);
+}
 
-    // Row 1: GPS while SOS is active, otherwise live sensor readings
+String MineGuardDevice::buildDataLine(const MineGuardStatus& status, int bpm, float distanceCm) const {
     char buffer[17];
-    if (sosActive) {
-        if (gps.getLatitude() != 0.0 || gps.getLongitude() != 0.0) {
-            snprintf(buffer, sizeof(buffer), "G:%2.2f,%2.2f",
-                     gps.getLatitude(), gps.getLongitude());
+    if (status.sosAlert) {
+        if (gpsSensor.hasFix()) {
+            snprintf(buffer, sizeof(buffer), "G:%2.2f,%2.2f", gpsSensor.getLatitude(), gpsSensor.getLongitude());
         } else {
             snprintf(buffer, sizeof(buffer), "GPS: Searching..");
         }
+    } else if (bpm > 0) {
+        snprintf(buffer, sizeof(buffer), "D:%3dcm P:%3dbpm", (int)distanceCm, bpm);
     } else {
-        int d = (int)proximity.getDistance();
-        snprintf(buffer, sizeof(buffer), "D:%3dcm P:%3dbpm", d, bpm);
+        snprintf(buffer, sizeof(buffer), "D:%3dcm P:--- ", (int)distanceCm);
     }
-    display.setLine(1, String(buffer));
-    display.handle(LcdDisplay::REFRESH_COMMAND);
+    return String(buffer);
 }
 
-// ── Main application tick: scan sensors, drive actuators, push telemetry ──
-void MineGuardDevice::update() {
-    // 1. Scan every sensor (each may raise events via on())
-    proximity.scanDistance();
-    pulse.scanPulse();
-    collision.scanCollision();
-    sos.scanButton();
-    gps.scanLocation();
+void MineGuardDevice::refreshDisplay(const MineGuardStatus& status, int bpm, float distanceCm) {
+    String header = buildHeader(status);
+    String dataLine = buildDataLine(status, bpm, distanceCm);
+    String signature = header + "|" + dataLine + (status.danger ? "|D" : "|S");
 
-    // 2. Compute current alert states
-    int bpm = pulse.getBpm();
-    bool proximityAlert = (proximity.getDistance() <= UltrasonicSensor::PROXIMITY_THRESHOLD_CM);
-    bool hrAlert        = (bpm >= PulseSensor::HIGH_BPM_THRESHOLD ||
-                           bpm <  PulseSensor::FATIGUE_BPM_THRESHOLD);
-    bool collisionActive = (millis() < collisionHoldUntil);
-    bool sosActive       = (millis() < sosHoldUntil);
-    bool danger = proximityAlert || hrAlert || collisionActive || sosActive;
+    if (signature == lastDisplaySignature) {
+        return;
+    }
 
-    // 3. Drive local indicators and the LCD
-    refreshIndicators(danger);
-    refreshDisplay(proximityAlert, hrAlert, collisionActive, sosActive, bpm);
+    display.setLineBuffer(0, header.c_str());
+    display.setLineBuffer(1, dataLine.c_str());
+    display.handle(CharacterLcdDisplay::UPDATE_TEXT_COMMAND);
+    lastDisplaySignature = signature;
 
-    // 4. Console snapshot
-    Serial.println("\n=== MINEGUARD READINGS ===");
-    Serial.print("Distance: ");   Serial.print(proximity.getDistance()); Serial.println(" cm");
-    Serial.print("Heart Rate: "); Serial.print(bpm);                     Serial.println(" bpm");
-    Serial.print("Collision: ");  Serial.println(collisionActive ? "YES" : "NO");
-    Serial.print("SOS: ");        Serial.println(sosActive ? "ACTIVE" : "idle");
-    Serial.print("Location: ");   Serial.print(gps.getLatitude(), 6);
-    Serial.print(", ");           Serial.println(gps.getLongitude(), 6);
-    Serial.println("==========================\n");
+    Serial.print("[CHANGE] ");
+    Serial.print(header);
+    Serial.print(" | ");
+    Serial.println(dataLine);
+}
 
-    // 5. Throttled telemetry to the Edge Service
-    if (metricPending && metricCallback != nullptr &&
-        (millis() - lastMetricSentAt >= METRIC_MIN_INTERVAL_MS)) {
-        metricCallback(
-            gps.getLatitude(),
-            gps.getLongitude(),
-            proximity.getDistance(),
-            bpm,
-            proximityAlert,
-            collisionActive,
-            sosActive
-        );
-        lastMetricSentAt = millis();
-        metricPending = false;
+void MineGuardDevice::queueTelemetryIfDue(const MineGuardStatus& status, int bpm, float distanceCm) {
+    if (millis() - lastTelemetryQueuedAt < TELEMETRY_INTERVAL_MS) {
+        return;
+    }
+
+    TelemetryPackage* telemetryPackage = new MineGuardTelemetryPackage(
+        deviceId,
+        bpm,
+        distanceCm,
+        status.collisionAlert,
+        gpsSensor.getLatitude(),
+        gpsSensor.getLongitude(),
+        gpsSensor.hasFix()
+    );
+
+    if (enqueueTelemetryPayload(&telemetryPackage)) {
+        lastTelemetryQueuedAt = millis();
+    } else {
+        delete telemetryPackage;
     }
 }
 
-// ── Accessors ──
-Led& MineGuardDevice::getDangerLed() { return dangerLed; }
-Led& MineGuardDevice::getSafeLed() { return safeLed; }
-Buzzer& MineGuardDevice::getBuzzer() { return buzzer; }
-LcdDisplay& MineGuardDevice::getDisplay() { return display; }
-UltrasonicSensor& MineGuardDevice::getProximitySensor() { return proximity; }
-PulseSensor& MineGuardDevice::getPulseSensor() { return pulse; }
-CollisionSensor& MineGuardDevice::getCollisionSensor() { return collision; }
-EmergencyButton& MineGuardDevice::getEmergencyButton() { return sos; }
-GPSSensor& MineGuardDevice::getGPSSensor() { return gps; }
+void MineGuardDevice::processQueuedTelemetryData(const TelemetryPackage* telemetryPackage) {
+    if (telemetryPackage == nullptr) {
+        return;
+    }
+
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.print("WiFi connected. IP: ");
+        Serial.println(WiFi.localIP());
+    }
+
+    bool sent = edgeGateway.sendTelemetryRecord(*telemetryPackage);
+    Serial.println(sent ? "Edge telemetry sent." : "Edge telemetry pending.");
+}

@@ -3,113 +3,82 @@
 
 /**
  * @file MineGuardDevice.h
- * @brief Application mediator for the MineGuard mining-safety IoT node.
- *
- * Mirrors the Modest-IoT "Device" application pattern: it owns every sensor and
- * actuator, reacts to their events via on(), drives local alert indicators, and
- * pushes telemetry to an Edge Service through an injected metric callback.
- *
- * Wokwi wiring (mineguard_V2.1):
- *   HC-SR04  TRIG:5  ECHO:18      Pulse/Pot: 32
- *   KY-031:  4       SOS btn: 13
- *   Red LED: 2       Green LED: 15      Buzzer: 23
- *   LCD I2C: SDA:21 SCL:22 (0x27)      GPS UART2: RX:16 TX:17
+ * @brief MineGuard embedded device built on the Modest IoT Nano Framework.
  */
 
-#include "Device.h"
-#include "UltrasonicSensor.h"
-#include "PulseSensor.h"
-#include "CollisionSensor.h"
-#include "EmergencyButton.h"
+#include <Arduino.h>
+#include <ModestIoT.h>
 #include "GPSSensor.h"
-#include "Led.h"
-#include "Buzzer.h"
-#include "LcdDisplay.h"
+#include "MineGuardBuzzer.h"
+#include "MineGuardCollisionSensor.h"
+#include "MineGuardPulseSensor.h"
+#include "MineGuardEdgeGatewayClient.h"
+#include "SafetyPolicy.h"
 
 class MineGuardDevice : public Device {
 private:
-    // -- Actuators --
-    Led         dangerLed;
-    Led         safeLed;
-    Buzzer      buzzer;
-    LcdDisplay  display;
+    Led dangerLed;
+    Led safeLed;
+    MineGuardBuzzer buzzer;
+    CharacterLcdDisplay display;
 
-    // -- Sensors --
-    UltrasonicSensor proximity;
-    PulseSensor      pulse;
-    CollisionSensor  collision;
-    EmergencyButton  sos;
-    GPSSensor        gps;
+    UltrasonicSensor distanceSensor;
+    MineGuardPulseSensor pulseSensor;
+    MineGuardCollisionSensor collisionSensor;
+    Button sosButton;
+    GPSSensor gpsSensor;
 
-    // -- Latched alert windows (momentary events held for visibility) --
+    WiFiConnectivityDriver wifiDriver;
+    MineGuardEdgeGatewayClient edgeGateway;
+    SafetyPolicy safetyPolicy;
+
+    const char* deviceId;
+
     unsigned long collisionHoldUntil;
     unsigned long sosHoldUntil;
+    unsigned long lastTelemetryQueuedAt;
 
-    // -- Telemetry throttling --
-    unsigned long lastMetricSentAt;
-    bool          metricPending;
+    String lastDisplaySignature;
+    bool lastDangerState;
+    bool lastAlarmSoundState;
+    bool indicatorsInitialized;
 
-    // -- Edge Service callback: (lat, lng, distanceCm, bpm, proximity, collision, sos) --
-    void (*metricCallback)(double, double, float, int, bool, bool, bool);
+    void refreshIndicators(const MineGuardStatus& status);
+    void refreshDisplay(const MineGuardStatus& status, int bpm, float distanceCm);
+    void queueTelemetryIfDue(const MineGuardStatus& status, int bpm, float distanceCm);
+    MineGuardStatus evaluateCurrentStatus();
+    bool shouldSoundAlarm(const MineGuardStatus& status) const;
+    String buildHeader(const MineGuardStatus& status) const;
+    String buildDataLine(const MineGuardStatus& status, int bpm, float distanceCm) const;
 
-    void refreshIndicators(bool danger);
-    void refreshDisplay(bool proximityAlert, bool hrAlert,
-                        bool collisionActive, bool sosActive, int bpm);
+protected:
+    void processQueuedTelemetryData(const TelemetryPackage* telemetryPackage) override;
 
 public:
-    // -- Pin layout (matches the MineGuard Wokwi diagram) --
-    static const int RED_LED_PIN    = 2;
-    static const int GREEN_LED_PIN  = 15;
-    static const int BUZZER_PIN     = 23;
+    static const int RED_LED_PIN = 15;
+    static const int GREEN_LED_PIN = 2;
+    static const int BUZZER_PIN = 23;
     static const uint8_t LCD_ADDRESS = 0x27;
-    static const int TRIG_PIN       = 5;
-    static const int ECHO_PIN       = 18;
-    static const int PULSE_PIN      = 32;
-    static const int COLLISION_PIN  = 4;
-    static const int SOS_PIN        = 13;
-    static const int GPS_SERIAL     = 2;  // UART2
-    static const int GPS_RX_PIN     = 16;
-    static const int GPS_TX_PIN     = 17;
 
-    // -- Behaviour timings --
+    static const int DISTANCE_TRIG_PIN = 5;
+    static const int DISTANCE_ECHO_PIN = 18;
+
+    static const int PULSE_PIN = 36;
+    static const int COLLISION_PIN = 4;
+    static const int SOS_PIN = 19;
+    static const int GPS_SERIAL = 2;
+    static const int GPS_RX_PIN = 16;
+    static const int GPS_TX_PIN = 17;
+
     static const unsigned long COLLISION_HOLD_MS = 3000;
-    static const unsigned long SOS_HOLD_MS       = 5000;
-    static const unsigned long METRIC_MIN_INTERVAL_MS = 5000;
+    static const unsigned long SOS_HOLD_MS = 5000;
+    static const unsigned long TELEMETRY_INTERVAL_MS = 5000;
 
-    MineGuardDevice(
-        int redLedPin   = RED_LED_PIN,
-        int greenLedPin = GREEN_LED_PIN,
-        int buzzerPin   = BUZZER_PIN,
-        uint8_t lcdAddr = LCD_ADDRESS,
-        int trigPin     = TRIG_PIN,
-        int echoPin     = ECHO_PIN,
-        int pulsePin    = PULSE_PIN,
-        int collisionPin = COLLISION_PIN,
-        int sosPin      = SOS_PIN,
-        int gpsSerial   = GPS_SERIAL,
-        int gpsRx       = GPS_RX_PIN,
-        int gpsTx       = GPS_TX_PIN
-    );
+    MineGuardDevice(const char* wifiSsid, const char* wifiPassword, const char* edgeTelemetryUrl,
+                    const char* edgeDeviceId, const char* edgeApiKey);
 
-    // -- Framework contract --
-    void on(Event event) override;
-    void handle(Command command) override;
-
-    // -- Application lifecycle --
     bool initialize();
-    void update();
-    void setMetricCallback(void (*callback)(double, double, float, int, bool, bool, bool));
-
-    // -- Accessors --
-    Led& getDangerLed();
-    Led& getSafeLed();
-    Buzzer& getBuzzer();
-    LcdDisplay& getDisplay();
-    UltrasonicSensor& getProximitySensor();
-    PulseSensor& getPulseSensor();
-    CollisionSensor& getCollisionSensor();
-    EmergencyButton& getEmergencyButton();
-    GPSSensor& getGPSSensor();
+    void on(Event event) override;
 };
 
 #endif // MINEGUARD_DEVICE_H
