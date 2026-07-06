@@ -8,14 +8,14 @@
 #include <Wire.h>
 #include "MineGuardDevice.h"
 
-static const char* WIFI_SSID = "";
-static const char* WIFI_PASSWORD = "";
+static const char* WIFI_SSID = "SILENTGF";
+static const char* WIFI_PASSWORD = "Silent192004";
 
 // Use the IP address of the computer or gateway running the Flask edge service.
 // Do not use localhost or 127.0.0.1 from the ESP32.
-static const char* EDGE_TELEMETRY_URL = "http://192.168.1.100:5001/api/v1/telemetry";
-static const char* EDGE_DEVICE_ID = "smart-band-001";
-static const char* EDGE_API_KEY = "test-api-key-123";
+static const char* EDGE_TELEMETRY_URL = "https://mineguard-edgeservice.onrender.com/api/v1/telemetry";
+static const char* EDGE_DEVICE_ID = "1";
+static const char* EDGE_API_KEY = "fc2308f2ca52405aaad880b2c6b5a500";
 
 MineGuardDevice* device = nullptr;
 

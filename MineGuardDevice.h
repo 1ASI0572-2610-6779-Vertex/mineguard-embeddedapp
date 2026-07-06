@@ -9,7 +9,9 @@
 #include <Arduino.h>
 #include <ModestIoT.h>
 #include "GPSSensor.h"
-#include "Buzzer.h"
+#include "MineGuardBuzzer.h"
+#include "MineGuardCollisionSensor.h"
+#include "MineGuardPulseSensor.h"
 #include "MineGuardEdgeGatewayClient.h"
 #include "SafetyPolicy.h"
 
@@ -17,12 +19,12 @@ class MineGuardDevice : public Device {
 private:
     Led dangerLed;
     Led safeLed;
-    Buzzer buzzer;
+    MineGuardBuzzer buzzer;
     CharacterLcdDisplay display;
 
     UltrasonicSensor distanceSensor;
-    PulseSensor pulseSensor;
-    Button collisionButton;
+    MineGuardPulseSensor pulseSensor;
+    MineGuardCollisionSensor collisionSensor;
     Button sosButton;
     GPSSensor gpsSensor;
 
@@ -38,12 +40,14 @@ private:
 
     String lastDisplaySignature;
     bool lastDangerState;
+    bool lastAlarmSoundState;
     bool indicatorsInitialized;
 
-    void refreshIndicators(bool danger);
+    void refreshIndicators(const MineGuardStatus& status);
     void refreshDisplay(const MineGuardStatus& status, int bpm, float distanceCm);
     void queueTelemetryIfDue(const MineGuardStatus& status, int bpm, float distanceCm);
     MineGuardStatus evaluateCurrentStatus();
+    bool shouldSoundAlarm(const MineGuardStatus& status) const;
     String buildHeader(const MineGuardStatus& status) const;
     String buildDataLine(const MineGuardStatus& status, int bpm, float distanceCm) const;
 
@@ -59,7 +63,7 @@ public:
     static const int DISTANCE_TRIG_PIN = 5;
     static const int DISTANCE_ECHO_PIN = 18;
 
-    static const int PULSE_PIN = 32;
+    static const int PULSE_PIN = 36;
     static const int COLLISION_PIN = 4;
     static const int SOS_PIN = 19;
     static const int GPS_SERIAL = 2;
