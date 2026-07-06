@@ -24,13 +24,15 @@ telemetry when the device state changes.
 - Distance alarm activates only when the measured distance is `20 cm` or less.
 - High heart-rate alarm activates at `100 BPM` or more.
 - Fatigue alarm activates below `55 BPM`.
-- Collision and SOS are debounced framework inputs, then held briefly on the LCD so the event is visible.
-- The buzzer uses a lower `450 Hz` tone to reduce perceived loudness.
+- The pulse sensor clears stale readings and shows `P:---` when no valid pulse waveform is present.
+- The collision sensor is interrupt-driven on `GPIO4` so short impact pulses are not missed.
+- SOS is held briefly on the LCD and LEDs, but pressing the SOS button does not activate the buzzer.
+- The buzzer uses a lower `450 Hz` tone for distance, pulse, and collision alarms.
 
 ## Architecture
 
 - `MineGuardDevice` extends the framework `Device`.
-- Framework sensors are registered with `appendSensorToScheduler`.
+- Framework sensors and MineGuard-specific sensor adapters are registered with `appendSensorToScheduler`.
 - Framework actuators receive `Command` objects.
 - `MineGuardTelemetryPackage` implements the framework `TelemetryPackage` contract.
 - `HttpEdgeGatewayClient` dispatches queued telemetry from the framework network worker.
@@ -99,35 +101,31 @@ Also install these dependencies from the Arduino Library Manager:
 
 ## Edge Service Connection
 
-1. Run the edge service on the computer connected to the same WiFi network.
-   The service must listen on `0.0.0.0`, not only on `127.0.0.1`, so the ESP32 can reach it:
+1. Use the Render edge service URL in `mineguard-embeddedapp.ino`:
 
-```sh
-flask --app app run --host 0.0.0.0 --port 5001
+```cpp
+static const char* EDGE_TELEMETRY_URL = "https://mineguard-edgeservice.onrender.com/api/v1/telemetry";
 ```
 
-2. Find that computer's LAN IP address.
-
-3. Update these constants in `mineguard-embeddedapp.ino`:
+2. Set the WiFi credentials for the network used by the ESP32:
 
 ```cpp
 static const char* WIFI_SSID = "YOUR_WIFI_SSID";
 static const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
-static const char* EDGE_TELEMETRY_URL = "http://YOUR_COMPUTER_IP:5001/api/v1/telemetry";
 ```
 
-Use the edge seeded credentials unless you changed them:
+3. Use the Render device credentials:
 
 ```cpp
-static const char* EDGE_DEVICE_ID = "smart-band-001";
-static const char* EDGE_API_KEY = "test-api-key-123";
+static const char* EDGE_DEVICE_ID = "1";
+static const char* EDGE_API_KEY = "fc2308f2ca52405aaad880b2c6b5a500";
 ```
 
 The embedded app posts telemetry to:
 
 ```http
 POST /api/v1/telemetry
-X-API-Key: test-api-key-123
+X-API-Key: fc2308f2ca52405aaad880b2c6b5a500
 Content-Type: application/json
 ```
 
@@ -135,7 +133,7 @@ Example payload:
 
 ```json
 {
-  "device_id": "smart-band-001",
+  "device_id": "1",
   "bpm": 72,
   "distance_cm": 120.0,
   "collision": false,

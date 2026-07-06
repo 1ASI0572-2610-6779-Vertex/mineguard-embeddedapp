@@ -2,18 +2,21 @@
 #define GPS_SENSOR_H
 
 #include <ModestIoT.h>
-#include <TinyGPSPlus.h>
 #include <HardwareSerial.h>
 
 class GPSSensor : public Sensor {
 private:
-    TinyGPSPlus gps;
     HardwareSerial gpsSerial;
+    char sentenceBuffer[96];
+    uint8_t sentenceIndex;
     double latitude;
     double longitude;
     int rxPin;
     int txPin;
     bool locationFix;
+
+    bool parseGgaSentence(const char* sentence);
+    double convertNmeaCoordinate(const char* rawCoordinate, const char* hemisphere) const;
 
 protected:
     void processEvent(Event& event) override;
