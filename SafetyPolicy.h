@@ -30,8 +30,8 @@ struct MineGuardStatus {
 class SafetyPolicy {
 public:
     static const int PROXIMITY_ALERT_DISTANCE_CM = 20;
-    static const int HIGH_BPM_THRESHOLD = 100;
-    static const int FATIGUE_BPM_THRESHOLD = 55;
+    static const int HIGH_BPM_THRESHOLD = 130;
+    static const int FATIGUE_BPM_THRESHOLD = 100;
 
     /**
      * @brief Evaluates current sensor values against MineGuard safety rules.
