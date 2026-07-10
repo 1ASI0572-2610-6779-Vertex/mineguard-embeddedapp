@@ -8,6 +8,9 @@
 
 #include <Arduino.h>
 #include <ModestIoT.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 #include "GPSSensor.h"
 #include "MineGuardBuzzer.h"
 #include "MineGuardCollisionSensor.h"
@@ -31,6 +34,8 @@ private:
     WiFiConnectivityDriver wifiDriver;
     MineGuardEdgeGatewayClient edgeGateway;
     SafetyPolicy safetyPolicy;
+    TaskHandle_t pulseSamplingTaskHandle;
+    SemaphoreHandle_t eventMutex;
 
     const char* deviceId;
 
@@ -50,6 +55,7 @@ private:
     bool shouldSoundAlarm(const MineGuardStatus& status) const;
     String buildHeader(const MineGuardStatus& status) const;
     String buildDataLine(const MineGuardStatus& status, int bpm, float distanceCm) const;
+    static void executePulseSamplingContext(void* taskParameters);
 
 protected:
     void processQueuedTelemetryData(const TelemetryPackage* telemetryPackage) override;
@@ -63,13 +69,14 @@ public:
     static const int DISTANCE_TRIG_PIN = 5;
     static const int DISTANCE_ECHO_PIN = 18;
 
-    static const int PULSE_PIN = 36;
+    static const int PULSE_PIN = 32;
     static const int COLLISION_PIN = 4;
     static const int SOS_PIN = 19;
     static const int GPS_SERIAL = 2;
     static const int GPS_RX_PIN = 16;
     static const int GPS_TX_PIN = 17;
 
+    static const unsigned long PULSE_SAMPLE_INTERVAL_MS = 10;
     static const unsigned long COLLISION_HOLD_MS = 3000;
     static const unsigned long SOS_HOLD_MS = 5000;
     static const unsigned long TELEMETRY_INTERVAL_MS = 5000;
@@ -79,6 +86,7 @@ public:
 
     bool initialize();
     void on(Event event) override;
+    ~MineGuardDevice() override;
 };
 
 #endif // MINEGUARD_DEVICE_H

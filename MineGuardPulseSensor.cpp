@@ -15,6 +15,9 @@ MineGuardPulseSensor::MineGuardPulseSensor(int pin, EventHandler* parentHandler)
       lastBeatAt(0),
       lastRefreshAt(0) {
     analogReadResolution(12);
+#if defined(ARDUINO_ARCH_ESP32)
+    analogSetPinAttenuation(pin, ADC_11db);
+#endif
     pinMode(pin, INPUT);
 }
 

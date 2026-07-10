@@ -17,6 +17,8 @@ MineGuardDevice::MineGuardDevice(const char* wifiSsid, const char* wifiPassword,
       gpsSensor(GPS_SERIAL, GPS_RX_PIN, GPS_TX_PIN, this),
       wifiDriver(wifiSsid, wifiPassword),
       edgeGateway(wifiDriver, edgeTelemetryUrl, edgeApiKey),
+      pulseSamplingTaskHandle(nullptr),
+      eventMutex(nullptr),
       deviceId(edgeDeviceId),
       collisionHoldUntil(0),
       sosHoldUntil(0),
@@ -27,15 +29,32 @@ MineGuardDevice::MineGuardDevice(const char* wifiSsid, const char* wifiPassword,
       indicatorsInitialized(false) {
 }
 
+MineGuardDevice::~MineGuardDevice() {
+    if (pulseSamplingTaskHandle != nullptr) {
+        vTaskDelete(pulseSamplingTaskHandle);
+        pulseSamplingTaskHandle = nullptr;
+    }
+
+    if (eventMutex != nullptr) {
+        vSemaphoreDelete(eventMutex);
+        eventMutex = nullptr;
+    }
+}
+
 bool MineGuardDevice::initialize() {
     Serial.println("Initializing MineGuard with Modest IoT Nano Framework...");
+
+    eventMutex = xSemaphoreCreateMutex();
+    if (eventMutex == nullptr) {
+        Serial.println("MineGuard initialization failed: event mutex unavailable.");
+        return false;
+    }
 
     wifiDriver.connect();
     Serial.println("WiFi connection requested. Use a 2.4 GHz network for ESP32.");
     initializeAsynchronousEngine(10);
 
     appendSensorToScheduler(&distanceSensor, Sensor::MEASURE_DATA_REQUESTED_EVENT_IDENTIFIER);
-    appendSensorToScheduler(&pulseSensor, Sensor::MEASURE_DATA_REQUESTED_EVENT_IDENTIFIER);
     appendSensorToScheduler(&collisionSensor, Sensor::MEASURE_DATA_REQUESTED_EVENT_IDENTIFIER);
     appendSensorToScheduler(&sosButton, Sensor::MEASURE_DATA_REQUESTED_EVENT_IDENTIFIER);
     appendSensorToScheduler(&gpsSensor, Sensor::MEASURE_DATA_REQUESTED_EVENT_IDENTIFIER);
@@ -47,11 +66,33 @@ bool MineGuardDevice::initialize() {
     MineGuardSnapshot initialSnapshot = {999.0f, 0, false, false, false};
     MineGuardStatus initialStatus = safetyPolicy.evaluate(initialSnapshot);
     refreshIndicators(initialStatus);
+
+    const BaseType_t pulseTaskCreated = xTaskCreatePinnedToCore(
+        &MineGuardDevice::executePulseSamplingContext,
+        "PulseSampler",
+        3072,
+        this,
+        2,
+        &pulseSamplingTaskHandle,
+        0);
+    if (pulseTaskCreated != pdPASS) {
+        Serial.println("MineGuard initialization failed: pulse sampler unavailable.");
+        return false;
+    }
+
     Serial.println("MineGuard ready. Framework scheduler is active.");
     return true;
 }
 
 void MineGuardDevice::on(Event event) {
+    bool lockTaken = false;
+    if (eventMutex != nullptr) {
+        if (xSemaphoreTake(eventMutex, portMAX_DELAY) != pdTRUE) {
+            return;
+        }
+        lockTaken = true;
+    }
+
     if (event.identifier == MineGuardCollisionSensor::COLLISION_DETECTED_EVENT_IDENTIFIER) {
         Serial.println(">> EVENT: COLLISION DETECTED");
         collisionHoldUntil = millis() + COLLISION_HOLD_MS;
@@ -79,6 +120,20 @@ void MineGuardDevice::on(Event event) {
 
     refreshDisplay(status, bpm, distanceCm);
     queueTelemetryIfDue(status, bpm, distanceCm);
+
+    if (lockTaken) {
+        xSemaphoreGive(eventMutex);
+    }
+}
+
+void MineGuardDevice::executePulseSamplingContext(void* taskParameters) {
+    MineGuardDevice* device = static_cast<MineGuardDevice*>(taskParameters);
+    TickType_t lastWakeTime = xTaskGetTickCount();
+
+    while (true) {
+        device->pulseSensor.on(Event(Sensor::MEASURE_DATA_REQUESTED_EVENT_IDENTIFIER));
+        vTaskDelayUntil(&lastWakeTime, pdMS_TO_TICKS(PULSE_SAMPLE_INTERVAL_MS));
+    }
 }
 
 MineGuardStatus MineGuardDevice::evaluateCurrentStatus() {
